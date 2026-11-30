@@ -1,15 +1,12 @@
 name: Build and Push SeaTunnel Web Images
 
 on:
-  # 支持在 Actions 页面手动触发，方便你控制构建时机
   workflow_dispatch:
-  # 推送到 main 分支时自动触发（可按需保留或删除）
   push:
     branches: [ main ]
 
 env:
   REGISTRY: ghcr.io
-  # 镜像名称自动使用你的 GitHub 用户名/仓库名
   IMAGE_BASE: ${{ github.repository }}
 
 jobs:
@@ -17,44 +14,54 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write          # 必须，用于推送镜像到 GHCR
+      packages: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # SeaTunnel Web 的构建需要 JDK 21 和 Node.js 20
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '21'
+          cache: 'maven'
 
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      # 构建前端与后端，生成发行包
-      # 项目根目录的 build.sh 封装了 mvnw 构建命令
+      # 1. 编译源码，生成发行包
       - name: Build distribution package
         run: |
           chmod +x build.sh
+          chmod +x mvnw
           sh build.sh code
 
-      # 定位发行包解压后的目录，用于后续复制前端静态资源
-      # 不同版本的目录名可能有差异，这里做一次自适应查找
+      # 2. 精准定位发行包解压后的目录
       - name: Locate distribution directory
         id: dist
         run: |
-          DIST_DIR=$(find . -maxdepth 4 -type d -name "apache-seatunnel-web-*" | head -n 1)
+          # 查找 apache-seatunnel-web-* 目录（unzip 后的产物）
+          DIST_DIR=$(find seatunnel-web-dist/target -maxdepth 1 -type d -name "apache-seatunnel-web-*" | head -n 1)
           if [ -z "$DIST_DIR" ]; then
-            echo "未找到发行包目录，构建可能失败"
+            # 兼容可能的 zip 文件未解压情况，先解压
+            ZIP_FILE=$(find seatunnel-web-dist/target -maxdepth 1 -name "apache-seatunnel-web-*.zip" | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              unzip -q "$ZIP_FILE" -d seatunnel-web-dist/target/
+              DIST_DIR=$(find seatunnel-web-dist/target -maxdepth 1 -type d -name "apache-seatunnel-web-*" | head -n 1)
+            fi
+          fi
+          
+          if [ -z "$DIST_DIR" ]; then
+            echo "❌ 未找到发行包目录，当前 target 目录内容如下："
+            ls -la seatunnel-web-dist/target/
             exit 1
           fi
+          echo "✅ 找到发行包目录: $DIST_DIR"
           echo "dist_dir=$DIST_DIR" >> $GITHUB_OUTPUT
 
-      # 登录 GHCR，使用 GitHub Actions 自动提供的令牌，无需手动配置 Secret
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -62,8 +69,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 构建后端镜像
-      # 使用项目自带的 docker/backend.dockerfile
+      # 3. 构建并推送后端镜像
       - name: Build and push backend image
         uses: docker/build-push-action@v5
         with:
@@ -74,14 +80,17 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:latest
             ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }}
 
-      # 构建前端镜像
-      # 项目没有单独的前端 Dockerfile，这里使用 nginx:alpine 直接打包静态资源
+      # 4. 构建并推送前端镜像
+      # 注意：前端静态资源在发行包的 web/ 目录下（参考 seatunnel-web-<version>/web/）
       - name: Build and push frontend image
         run: |
           cat > /tmp/frontend.Dockerfile <<'EOF'
           FROM nginx:alpine
+          # 将静态资源拷贝到 nginx 的默认目录
           COPY ${{ steps.dist.outputs.dist_dir }}/web/ /usr/share/nginx/html/
+          # 可选：如果需要自定义 nginx 配置反向代理 API，可在此添加 COPY nginx.conf
           EOF
+          
           docker buildx build \
             -f /tmp/frontend.Dockerfile \
             --push \
