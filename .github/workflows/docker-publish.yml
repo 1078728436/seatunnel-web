@@ -34,12 +34,18 @@ jobs:
         with:
           node-version: '20'
 
+      # =================================================================
+      # 1. 编译 Web 后端
+      # =================================================================
       - name: Build Web backend
         run: |
           chmod +x build.sh mvnw
           sh build.sh code
           ./mvnw package -DskipTests || true
 
+      # =================================================================
+      # 2. 编译 Web 前端
+      # =================================================================
       - name: Build Web frontend
         run: |
           cd seatunnel-ui
@@ -47,44 +53,49 @@ jobs:
           if npm run | grep -q "build:prod"; then npm run build:prod; else npm run build; fi
 
       # =================================================================
-      # 1. 下载并准备 SeaTunnel 引擎
+      # 3. 下载并缓存 SeaTunnel 引擎
       # =================================================================
+      - name: Cache SeaTunnel Engine
+        id: cache-engine
+        uses: actions/cache@v4
+        with:
+          path: apache-seatunnel-${{ env.SEATUNNEL_VERSION }}-bin.tar.gz
+          key: ${{ runner.os }}-seatunnel-${{ env.SEATUNNEL_VERSION }}
+
       - name: Download SeaTunnel Engine
+        if: steps.cache-engine.outputs.cache-hit != 'true'
         run: |
-          # 改用官方 CDN 源，速度通常比 archive 快
           ENGINE_URL="https://dlcdn.apache.org/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz"
-          echo "正在下载引擎，请稍候..."
-          # -nv 显示简洁进度，-t 3 重试3次，-T 60 超时60秒
+          echo "正在下载引擎..."
           wget -nv -t 3 -T 60 "$ENGINE_URL" || \
           wget -nv -t 3 -T 60 "https://archive.apache.org/dist/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz"
-          
+
+      - name: Extract SeaTunnel Engine
+        run: |
           tar -xzf "apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" -C /opt/
           mv "/opt/apache-seatunnel-${SEATUNNEL_VERSION}" /opt/seatunnel
           echo "✅ 引擎已解压至 /opt/seatunnel"
 
       # =================================================================
-      # 2. 安装连接器插件 & MySQL JDBC 驱动
+      # 4. 安装连接器插件 & MySQL JDBC 驱动
       # =================================================================
       - name: Install Connectors & MySQL Driver
         run: |
           cd /opt/seatunnel
-
-          # ----- 安装官方连接器 (CDC, JDBC 等) -----
-          # 方法A (推荐): 使用内置脚本安装特定版本的所有连接器
-          echo "正在安装 SeaTunnel 2.3.11 官方连接器..."
+          chmod +x bin/*.sh
+          
+          # 安装官方连接器 (CDC, JDBC 等)
+          echo "正在安装连接器..."
           sh bin/install-plugin.sh ${SEATUNNEL_VERSION} || true
 
-          # 如果脚本安装不成功，尝试手动下载关键连接器 (CDCF / JDBC)
-          # 这里可以补充具体的 wget 链接，但 install-plugin.sh 通常足够
-
-          # ----- 下载 MySQL JDBC 驱动并放入 lib/ 目录 -----
+          # 下载 MySQL JDBC 驱动并放入 lib/ 目录
           echo "正在下载 MySQL JDBC 驱动..."
           MYSQL_DRIVER_URL="https://repo1.maven.org/maven2/mysql/mysql-connector-java/${MYSQL_DRIVER_VERSION}/mysql-connector-java-${MYSQL_DRIVER_VERSION}.jar"
           wget -q "$MYSQL_DRIVER_URL" -O "lib/mysql-connector-java-${MYSQL_DRIVER_VERSION}.jar"
           
-          echo "✅ 连接器与驱动安装完成，检查目录:"
-          ls -la connectors/ | head -n 10
-          ls -la lib/ | grep mysql
+          echo "✅ 插件安装完成，检查目录:"
+          ls -la connectors/ | head -n 5 || true
+          ls -la lib/ | grep mysql || true
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -94,11 +105,11 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # =================================================================
-      # 3. 构建后端镜像 (Web + 引擎 + 连接器)
+      # 5. 构建并推送后端镜像 (Web + 引擎 + 连接器)
       # =================================================================
       - name: Build and push backend image
         run: |
-          # ----- 智能查找可执行 JAR -----
+          # ---- 智能查找可执行 JAR ----
           JAR_FILE=""
           for jar in $(find . -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" -not -name "*.original"); do
             if unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null | grep -q "Main-Class"; then
@@ -121,44 +132,61 @@ jobs:
           cat > /tmp/backend.Dockerfile <<'EOF'
           FROM eclipse-temurin:8-jre-alpine
           RUN apk add --no-cache bash curl
-          # 复制完整的引擎目录（已包含连接器和驱动）
           COPY ./seatunnel-engine /opt/seatunnel
           ENV SEATUNNEL_HOME=/opt/seatunnel
           WORKDIR /app
           COPY ./app.jar /app/app.jar
           EXPOSE 9527
-          # 后台启动 Zeta 引擎，前台启动 Web 应用
           ENTRYPOINT ["sh", "-c", "/opt/seatunnel/bin/seatunnel-cluster.sh -d && java -jar /app/app.jar"]
           EOF
 
+          # 使用 GHA 缓存加速构建
           docker buildx build \
             -f /tmp/backend.Dockerfile \
             --push \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:latest \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }} \
             .
 
       # =================================================================
-      # 4. 构建前端镜像 (保持不变)
+      # 6. 构建并推送前端镜像
       # =================================================================
       - name: Build and push frontend image
         run: |
           if [ ! -d "seatunnel-ui/dist" ]; then echo "❌ dist 不存在"; exit 1; fi
+          
           cat > nginx.conf <<'EOF'
           server {
               listen 80;
-              location /ui/ { alias /usr/share/nginx/html/; index index.html; try_files $uri $uri/ /ui/index.html; }
-              location /api/ { proxy_pass http://seatunnel-web-api:9527/; }
+              server_name localhost;
+              location /ui/ {
+                  alias /usr/share/nginx/html/;
+                  index index.html;
+                  try_files $uri $uri/ /ui/index.html;
+              }
+              location /api/ {
+                  proxy_pass http://seatunnel-web-api:9527/;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              }
           }
           EOF
+          
           cat > /tmp/frontend.Dockerfile <<'EOF'
           FROM nginx:stable-alpine
           COPY seatunnel-ui/dist/ /usr/share/nginx/html/
           COPY nginx.conf /etc/nginx/conf.d/default.conf
           EOF
+          
+          # 使用 GHA 缓存加速构建
           docker buildx build \
             -f /tmp/frontend.Dockerfile \
             --push \
+            --cache-from type=gha \
+            --cache-to type=gha,mode=max \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web:latest \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web:${{ github.sha }} \
             .
