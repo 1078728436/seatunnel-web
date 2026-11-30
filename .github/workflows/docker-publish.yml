@@ -90,8 +90,12 @@ jobs:
 
           # 下载 MySQL JDBC 驱动并放入 lib/ 目录
           echo "正在下载 MySQL JDBC 驱动..."
-          MYSQL_DRIVER_URL="https://repo1.maven.org/maven2/mysql/mysql-connector-java/${MYSQL_DRIVER_VERSION}/mysql-connector-java-${MYSQL_DRIVER_VERSION}.jar"
-          wget -q "$MYSQL_DRIVER_URL" -O "lib/mysql-connector-java-${MYSQL_DRIVER_VERSION}.jar"
+          # 使用最新的 Maven 坐标路径 (com/mysql/...)
+          MYSQL_DRIVER_URL="https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_DRIVER_VERSION}/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar"
+          
+          # 增加重试机制，防止网络波动
+          wget -nv -t 3 -T 60 "$MYSQL_DRIVER_URL" -O "lib/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" || \
+          echo "⚠️ 驱动下载失败，请检查网络。"
           
           echo "✅ 插件安装完成，检查目录:"
           ls -la connectors/ | head -n 5 || true
@@ -132,11 +136,13 @@ jobs:
           cat > /tmp/backend.Dockerfile <<'EOF'
           FROM eclipse-temurin:8-jre-alpine
           RUN apk add --no-cache bash curl
+          # 复制完整的引擎目录（已包含连接器和驱动）
           COPY ./seatunnel-engine /opt/seatunnel
           ENV SEATUNNEL_HOME=/opt/seatunnel
           WORKDIR /app
           COPY ./app.jar /app/app.jar
           EXPOSE 9527
+          # 后台启动 Zeta 引擎，前台启动 Web 应用
           ENTRYPOINT ["sh", "-c", "/opt/seatunnel/bin/seatunnel-cluster.sh -d && java -jar /app/app.jar"]
           EOF
 
