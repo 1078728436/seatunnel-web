@@ -38,13 +38,23 @@ jobs:
           chmod +x build.sh mvnw
           sh build.sh code
 
-      # 2. 编译前端（进入 seatunnel-ui，生成 dist）
+      # 2. 编译前端（智能检测并生成 dist）
       - name: Build frontend
         run: |
           cd seatunnel-ui
           npm install
-          npm run build
-          # 产物应在 seatunnel-ui/dist/
+          echo "=== 发现以下可用脚本 ==="
+          npm run
+          echo "======================="
+          
+          if npm run | grep -q "build:prod"; then
+            npm run build:prod
+          elif npm run | grep -q "build"; then
+            npm run build
+          else
+            echo "❌ package.json 中找不到任何构建命令！"
+            exit 1
+          fi
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -53,7 +63,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 3. 构建并推送后端镜像（自动查找 JAR）
+      # 3. 构建并推送后端镜像
       - name: Build and push backend image
         run: |
           JAR_FILE=$(find . -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | grep -i "server" | head -n 1)
@@ -77,10 +87,9 @@ jobs:
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }} \
             ${{ github.workspace }}
 
-      # 4. 构建并推送前端镜像（包含正确的 Nginx 配置）
+      # 4. 构建并推送前端镜像
       - name: Build and push frontend image
         run: |
-          # 确认 dist 目录存在
           if [ ! -d "seatunnel-ui/dist" ]; then
             echo "❌ seatunnel-ui/dist 不存在，前端编译可能失败"
             exit 1
