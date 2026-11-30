@@ -32,34 +32,37 @@ jobs:
         with:
           node-version: '20'
 
-      # 1. 编译源码，生成发行包
+      # 1. 编译源码
       - name: Build distribution package
         run: |
           chmod +x build.sh
           chmod +x mvnw
           sh build.sh code
 
-      # 2. 精准定位发行包解压后的目录
-      - name: Locate distribution directory
-        id: dist
+      # 2. 全局搜索编译产物（后端 JAR 和前端目录）
+      - name: Locate compiled artifacts
+        id: locate
         run: |
-          # 查找 apache-seatunnel-web-* 目录（unzip 后的产物）
-          DIST_DIR=$(find seatunnel-web-dist/target -maxdepth 1 -type d -name "apache-seatunnel-web-*" | head -n 1)
-          if [ -z "$DIST_DIR" ]; then
-            # 兼容可能的 zip 文件未解压情况，先解压
-            ZIP_FILE=$(find seatunnel-web-dist/target -maxdepth 1 -name "apache-seatunnel-web-*.zip" | head -n 1)
-            if [ -n "$ZIP_FILE" ]; then
-              unzip -q "$ZIP_FILE" -d seatunnel-web-dist/target/
-              DIST_DIR=$(find seatunnel-web-dist/target -maxdepth 1 -type d -name "apache-seatunnel-web-*" | head -n 1)
-            fi
+          # 寻找后端编译生成的 Jar 包（排除源码包和文档包）
+          JAR_FILE=$(find . -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | grep -i "server" | head -n 1)
+          if [ -z "$JAR_FILE" ]; then
+             # 备用：如果名字里没有 server，找体积最大的 JAR
+             JAR_FILE=$(find . -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | head -n 1)
           fi
-          
-          if [ -z "$DIST_DIR" ]; then
-            echo "❌ 未找到发行包目录，当前 target 目录内容如下："
-            ls -la seatunnel-web-dist/target/
+
+          # 寻找前端静态资源目录（dist 或 build）
+          DIST_DIR=$(find . -type d \( -name "dist" -o -name "build" \) | grep -v "node_modules" | head -n 1)
+
+          echo "✅ 找到后端 JAR: $JAR_FILE"
+          echo "✅ 找到前端目录: $DIST_DIR"
+
+          if [ -z "$JAR_FILE" ]; then
+            echo "❌ 找不到后端 JAR 包，打印目录结构以便排查："
+            find . -maxdepth 2 -type d | grep -v ".git"
             exit 1
           fi
-          echo "✅ 找到发行包目录: $DIST_DIR"
+
+          echo "jar_file=$JAR_FILE" >> $GITHUB_OUTPUT
           echo "dist_dir=$DIST_DIR" >> $GITHUB_OUTPUT
 
       - name: Log in to GitHub Container Registry
@@ -69,26 +72,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 3. 构建并推送后端镜像
+      # 3. 现场生成 Dockerfile 并构建后端镜像
       - name: Build and push backend image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./docker/backend.dockerfile
-          push: true
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:latest
-            ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }}
+        run: |
+          cat > /tmp/backend.Dockerfile <<'EOF'
+          FROM eclipse-temurin:21-jre-alpine
+          WORKDIR /app
+          COPY ${{ steps.locate.outputs.jar_file }} /app/app.jar
+          EXPOSE 9527
+          ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+          EOF
+          
+          docker buildx build \
+            -f /tmp/backend.Dockerfile \
+            --push \
+            -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:latest \
+            -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }} \
+            .
 
-      # 4. 构建并推送前端镜像
-      # 注意：前端静态资源在发行包的 web/ 目录下（参考 seatunnel-web-<version>/web/）
+      # 4. 现场生成 Dockerfile 并构建前端镜像
       - name: Build and push frontend image
         run: |
           cat > /tmp/frontend.Dockerfile <<'EOF'
           FROM nginx:alpine
-          # 将静态资源拷贝到 nginx 的默认目录
-          COPY ${{ steps.dist.outputs.dist_dir }}/web/ /usr/share/nginx/html/
-          # 可选：如果需要自定义 nginx 配置反向代理 API，可在此添加 COPY nginx.conf
+          COPY ${{ steps.locate.outputs.dist_dir }}/ /usr/share/nginx/html/
           EOF
           
           docker buildx build \
