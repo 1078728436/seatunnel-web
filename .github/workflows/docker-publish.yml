@@ -20,11 +20,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      # 1. 设置 JDK 8
+      - name: Set up JDK 8
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '21'
+          java-version: '8'
           cache: 'maven'
 
       - name: Set up Node.js 20
@@ -32,13 +33,13 @@ jobs:
         with:
           node-version: '20'
 
-      # 1. 编译后端（生成 JAR）
+      # 2. 编译后端
       - name: Build backend
         run: |
           chmod +x build.sh mvnw
           sh build.sh code
 
-      # 2. 编译前端（智能检测并生成 dist）
+      # 3. 编译前端
       - name: Build frontend
         run: |
           cd seatunnel-ui
@@ -63,17 +64,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 3. 构建并推送后端镜像
+      # 4. 构建并推送后端镜像（改用 JDK 8 JRE）
       - name: Build and push backend image
         run: |
+          # 查找编译好的 JAR
           JAR_FILE=$(find . -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | grep -i "server" | head -n 1)
           if [ -z "$JAR_FILE" ]; then
             JAR_FILE=$(find . -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | head -n 1)
           fi
           echo "✅ 后端 JAR: $JAR_FILE"
 
+          # 运行环境使用 8-jre-alpine
           cat > /tmp/backend.Dockerfile <<'EOF'
-          FROM eclipse-temurin:21-jre-alpine
+          FROM eclipse-temurin:8-jre-alpine
           WORKDIR /app
           COPY ${{ github.workspace }}/$JAR_FILE /app/app.jar
           EXPOSE 9527
@@ -87,7 +90,7 @@ jobs:
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }} \
             ${{ github.workspace }}
 
-      # 4. 构建并推送前端镜像
+      # 5. 构建并推送前端镜像
       - name: Build and push frontend image
         run: |
           if [ ! -d "seatunnel-ui/dist" ]; then
@@ -95,7 +98,6 @@ jobs:
             exit 1
           fi
 
-          # 写入正确的 Nginx 配置：/ui/ 路径 + API 代理
           cat > /tmp/nginx.conf <<'EOF'
           server {
               listen 80;
