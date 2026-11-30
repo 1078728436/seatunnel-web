@@ -64,32 +64,44 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # 4. 构建并推送后端镜像（改用 JDK 8 JRE）
+      # 4. 构建并推送后端镜像
       - name: Build and push backend image
         run: |
-          # 查找编译好的 JAR
-          JAR_FILE=$(find . -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | grep -i "server" | head -n 1)
+          # 精确到 seatunnel-app 目录找主启动包，排除源码包和原始包
+          JAR_FILE=$(find seatunnel-app/target -type f -name "*.jar" -not -name "*-sources.jar" -not -name "*-javadoc.jar" -not -name "*.original" | head -n 1)
+          
+          # 如果没找到，退回到全局找体积最大的 jar
           if [ -z "$JAR_FILE" ]; then
-            JAR_FILE=$(find . -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | head -n 1)
+            echo "⚠️ 在 seatunnel-app/target 没找到，尝试全局查找..."
+            JAR_FILE=$(find . -type f -name "*.jar" -not -name "*-sources.jar" -not -name "*-javadoc.jar" -not -name "*.original" | grep -i "server" | head -n 1)
           fi
-          echo "✅ 后端 JAR: $JAR_FILE"
+          
+          if [ -z "$JAR_FILE" ]; then
+            echo "❌ 找不到后端 JAR 包"
+            exit 1
+          fi
+          echo "✅ 正确的后端 JAR: $JAR_FILE"
+          
+          # 把它复制到当前目录，命名为 app.jar
+          cp "$JAR_FILE" ./app.jar
 
-          # 运行环境使用 8-jre-alpine
+          # 写 Dockerfile（注意这里去掉了路径变量，直接用 app.jar）
           cat > /tmp/backend.Dockerfile <<'EOF'
           FROM eclipse-temurin:8-jre-alpine
           WORKDIR /app
-          COPY ${{ github.workspace }}/$JAR_FILE /app/app.jar
+          COPY ./app.jar /app/app.jar
           EXPOSE 9527
           ENTRYPOINT ["java", "-jar", "/app/app.jar"]
           EOF
 
+          # 构建时 context 是当前目录（包含刚刚复制出来的 app.jar）
           docker buildx build \
             -f /tmp/backend.Dockerfile \
             --push \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:latest \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }} \
-            ${{ github.workspace }}
-
+            .
+            
       # 5. 构建并推送前端镜像
       - name: Build and push frontend image
         run: |
