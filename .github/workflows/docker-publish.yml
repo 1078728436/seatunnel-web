@@ -51,8 +51,13 @@ jobs:
       # =================================================================
       - name: Download SeaTunnel Engine
         run: |
-          ENGINE_URL="https://archive.apache.org/dist/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz"
-          wget -q "$ENGINE_URL"
+          # 改用官方 CDN 源，速度通常比 archive 快
+          ENGINE_URL="https://dlcdn.apache.org/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz"
+          echo "正在下载引擎，请稍候..."
+          # -nv 显示简洁进度，-t 3 重试3次，-T 60 超时60秒
+          wget -nv -t 3 -T 60 "$ENGINE_URL" || \
+          wget -nv -t 3 -T 60 "https://archive.apache.org/dist/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz"
+          
           tar -xzf "apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" -C /opt/
           mv "/opt/apache-seatunnel-${SEATUNNEL_VERSION}" /opt/seatunnel
           echo "✅ 引擎已解压至 /opt/seatunnel"
