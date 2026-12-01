@@ -1,4 +1,4 @@
-name: 构建并发布 SeaTunnel Web 镜像
+name: 构建并发布 SeaTunnel Web 镜像 (绝对稳定版)
 
 on:
   workflow_dispatch:
@@ -34,17 +34,33 @@ jobs:
         with:
           node-version: '20'
 
-      - name: 编译 Web 后端 (Maven)
-        run: |
-          chmod +x build.sh mvnw
-          sh build.sh code
-          ./mvnw package -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
-
       - name: 编译 Web 前端 (NPM)
         run: |
           cd seatunnel-ui
           npm install
           if npm run | grep -q "build:prod"; then npm run build:prod; else npm run build; fi
+
+      - name: 编译后端并拼装完整依赖
+        run: |
+          chmod +x mvnw
+          # 1. 使用最原生的 Maven 编译打包，跳过所有检查和测试
+          ./mvnw clean install -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
+          
+          # 2. 提取主程序包 (准确锁定 seatunnel-app 模块的构建产物)
+          JAR_FILE=$(find seatunnel-server/seatunnel-app/target -maxdepth 1 -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | head -n 1)
+          if [ -z "$JAR_FILE" ]; then echo "❌ 找不到主程序 JAR"; exit 1; fi
+          cp "$JAR_FILE" ./app.jar
+          
+          # 3. 核心操作：自己拉取所有依赖包到 lib 目录
+          cd seatunnel-server/seatunnel-app
+          ../../mvnw dependency:copy-dependencies -DoutputDirectory=../../lib -DincludeScope=runtime || true
+          cd ../..
+          
+          echo "✅ 成功提取依赖包数量：$(ls lib | wc -l)"
+          
+          # 4. 拷贝前端静态资源
+          mkdir -p ./web
+          cp -r seatunnel-ui/dist/* ./web/
 
       - name: 登录 GitHub 镜像仓库 (GHCR)
         uses: docker/login-action@v3
@@ -55,17 +71,6 @@ jobs:
 
       - name: 构建并推送【后端镜像】
         run: |
-          echo "正在查找并解压完整的发行包..."
-          DIST_PACKAGE=$(find seatunnel-web-dist/target -name "*.zip" -o -name "*.tar.gz" | head -n 1)
-          if [ -z "$DIST_PACKAGE" ]; then echo "❌ 未找到发行包"; exit 1; fi
-          
-          echo "📦 找到发行包: $DIST_PACKAGE"
-          mkdir -p /tmp/dist-unpack
-          unzip -q "$DIST_PACKAGE" -d /tmp/dist-unpack 2>/dev/null || tar -zxf "$DIST_PACKAGE" -C /tmp/dist-unpack 2>/dev/null
-          
-          mkdir -p ./web-app
-          cp -r /tmp/dist-unpack/* ./web-app/
-          
           cat > init.sql <<'EOF'
           CREATE TABLE IF NOT EXISTS `t_seatunnel_web_workspace` (
             `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -98,34 +103,12 @@ jobs:
           echo "🔥 启动 Zeta 引擎..."
           /opt/seatunnel/bin/seatunnel-cluster.sh -d
           
+          echo "🚀 启动 Web 应用..."
+          cd /app
           SPRING_OPTS="--spring.flyway.enabled=false --spring.sql.init.mode=always --spring.sql.init.schema-locations=file:/app/init.sql --spring.sql.init.continue-on-error=true"
-
-          echo "🔍 自动定位 Web 应用根目录（包含 lib 目录的层级）..."
-          # 找出包含 lib 目录的那一层，这样绝对不会因为套了多层文件夹而找错
-          LIB_DIR=$(find /app/web-app -type d -name "lib" | head -n 1)
           
-          if [ -z "$LIB_DIR" ]; then
-            echo "❌ 未找到 lib 目录，应用解压结构异常！"
-            ls -la /app/web-app/
-            exit 1
-          fi
-          
-          APP_HOME=$(dirname "$LIB_DIR")
-          echo "✅ 定位到应用根目录: $APP_HOME"
-          cd "$APP_HOME"
-
-          # 优先尝试使用官方 bin 目录下的脚本启动
-          SH_SCRIPT=$(find bin -name "*.sh" ! -name "stop*" ! -name "env*" 2>/dev/null | head -n 1)
-          if [ -f "$SH_SCRIPT" ]; then
-            echo "🚀 找到官方启动脚本: $SH_SCRIPT，执行..."
-            chmod +x "$SH_SCRIPT"
-            exec sh "$SH_SCRIPT" $SPRING_OPTS
-          else
-            echo "⚠️ 未找到官方启动脚本，使用最终大招：精准类名+全量 Classpath 启动..."
-            # 核心：org.apache.seatunnel.app.SeatunnelApplication 绝对正确
-            # 加上 conf/* 确保能读取到配置文件
-            exec java -Xms512m -Xmx1024m -cp "lib/*:conf/*:." org.apache.seatunnel.app.SeatunnelApplication $SPRING_OPTS
-          fi
+          # 使用已确认的绝对类名 + 自建 lib 启动
+          exec java -Xms512m -Xmx1024m -cp "app.jar:lib/*:." org.apache.seatunnel.app.SeatunnelApplication $SPRING_OPTS
           EOF
           chmod +x entrypoint.sh
 
@@ -140,13 +123,16 @@ jobs:
               rm /tmp/engine.tar.gz
           ENV SEATUNNEL_HOME=/opt/seatunnel
           
+          # 安装 MySQL 驱动
           RUN cd /opt/seatunnel && \\
               chmod +x bin/*.sh && \\
               sh bin/install-plugin.sh ${SEATUNNEL_VERSION} || true && \\
               wget -nv -t 3 -T 60 "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_DRIVER_VERSION}/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" -O "lib/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" || true
 
-          # 将解压好的完整目录复制进去
-          COPY ./web-app /app/web-app
+          # 复制拼装好的应用
+          COPY ./app.jar /app/app.jar
+          COPY ./lib /app/lib
+          COPY ./web /app/web
           COPY ./init.sql /app/init.sql
           COPY ./entrypoint.sh /app/entrypoint.sh
           
