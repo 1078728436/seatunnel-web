@@ -46,33 +46,6 @@ jobs:
           npm install
           if npm run | grep -q "build:prod"; then npm run build:prod; else npm run build; fi
 
-      # 下载并缓存引擎
-      - name: Cache SeaTunnel Engine
-        id: cache-engine
-        uses: actions/cache@v4
-        with:
-          path: apache-seatunnel-${{ env.SEATUNNEL_VERSION }}-bin.tar.gz
-          key: ${{ runner.os }}-seatunnel-${{ env.SEATUNNEL_VERSION }}
-
-      - name: Download SeaTunnel Engine
-        if: steps.cache-engine.outputs.cache-hit != 'true'
-        run: |
-          wget -nv -t 3 -T 60 "https://dlcdn.apache.org/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" || \
-          wget -nv -t 3 -T 60 "https://archive.apache.org/dist/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz"
-
-      - name: Extract SeaTunnel Engine
-        run: |
-          tar -xzf "apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" -C /opt/
-          mv "/opt/apache-seatunnel-${SEATUNNEL_VERSION}" /opt/seatunnel
-
-      - name: Install Connectors & MySQL Driver
-        run: |
-          cd /opt/seatunnel
-          chmod +x bin/*.sh
-          sh bin/install-plugin.sh ${SEATUNNEL_VERSION} || true
-          MYSQL_DRIVER_URL="https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_DRIVER_VERSION}/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar"
-          wget -nv -t 3 -T 60 "$MYSQL_DRIVER_URL" -O "lib/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" || echo "⚠️ 驱动下载失败"
-
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -80,9 +53,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # =================================================================
+      # 构建后端镜像（把引擎下载和解压放在 Docker 内部完成）
+      # =================================================================
       - name: Build and push backend image
         run: |
-          # 1. 查找可执行 JAR
+          # 1. 查找可执行 JAR 并复制到当前目录
           JAR_FILE=""
           for jar in $(find . -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" -not -name "*.original"); do
             if unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null | grep -q "Main-Class"; then
@@ -98,9 +74,8 @@ jobs:
           fi
           if [ -z "$JAR_FILE" ]; then echo "❌ 未找到可执行 JAR"; exit 1; fi
           cp "$JAR_FILE" ./app.jar
-          cp -r /opt/seatunnel ./seatunnel-engine
 
-          # 2. 生成兜底的初始化 SQL（去除 CREATE DATABASE，直接建表）
+          # 2. 生成初始化 SQL
           cat > init.sql <<'EOF'
           CREATE TABLE IF NOT EXISTS `t_seatunnel_web_workspace` (
             `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -111,9 +86,7 @@ jobs:
             PRIMARY KEY (`id`),
             UNIQUE KEY `uk_workspace_name` (`workspace_name`)
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
           INSERT IGNORE INTO `t_seatunnel_web_workspace` (`workspace_name`, `description`) VALUES ('default', 'Default Workspace');
-
           CREATE TABLE IF NOT EXISTS `t_seatunnel_web_user` (
             `id` bigint(20) NOT NULL AUTO_INCREMENT,
             `username` varchar(255) NOT NULL,
@@ -122,55 +95,54 @@ jobs:
             PRIMARY KEY (`id`),
             UNIQUE KEY `uk_username` (`username`)
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-
           INSERT IGNORE INTO `t_seatunnel_web_user` (`username`, `password`) VALUES ('admin', 'admin');
           EOF
 
-          # 3. 生成 entrypoint.sh（读取 Compose 环境变量）
+          # 3. 生成启动脚本
           cat > entrypoint.sh <<'EOF'
           #!/bin/sh
-
           DB_HOST=${SEATUNNEL_WEB_DATABASE_HOST:-mysql}
           DB_PORT=${SEATUNNEL_WEB_DATABASE_PORT:-3306}
           DB_USER=${SPRING_DATASOURCE_USERNAME:-root}
           DB_PASS=${SPRING_DATASOURCE_PASSWORD:-root}
           DB_NAME=${SEATUNNEL_WEB_DATABASE_NAME:-seatunnel_web}
-
           export MYSQL_PWD=$DB_PASS
-
-          echo "⏳ 正在等待元数据库 ($DB_HOST:$DB_PORT) 就绪..."
-          until mysqladmin ping -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" --silent; do
-            echo "MySQL 尚未就绪，等待 2 秒..."
-            sleep 2
-          done
-
+          echo "⏳ 等待元数据库 ($DB_HOST:$DB_PORT) 就绪..."
+          until mysqladmin ping -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" --silent; do sleep 2; done
           echo "✅ MySQL 已就绪，检查表结构..."
           TABLE_EXISTS=$(mysql -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" -D"$DB_NAME" -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '$DB_NAME' AND table_name = 't_seatunnel_web_user';")
-
           if [ "$TABLE_EXISTS" -eq "0" ]; then
-            echo "🚀 未检测到表结构，开始自动初始化数据库..."
+            echo "🚀 初始化数据库..."
             mysql -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" -D"$DB_NAME" < /app/init.sql
-            echo "✅ 数据库初始化完成！"
           else
-            echo "✅ 数据库表已存在，跳过初始化。"
+            echo "✅ 表已存在，跳过。"
           fi
-
-          echo "🔥 启动 SeaTunnel Zeta 引擎..."
+          echo "🔥 启动 Zeta 引擎..."
           /opt/seatunnel/bin/seatunnel-cluster.sh -d
-
-          echo "🔥 启动 Web 后端应用 (强制禁用 Flyway)..."
-          # 核心：加上 --spring.flyway.enabled=false 覆盖 compose 里的配置
+          echo "🔥 启动 Web 应用..."
           exec java -jar /app/app.jar --spring.flyway.enabled=false
           EOF
-          
           chmod +x entrypoint.sh
 
-          # 4. 编写 Dockerfile
-          cat > /tmp/backend.Dockerfile <<'EOF'
+          # 4. 编写终极优化的 Dockerfile（利用 Docker 内部缓存层）
+          cat > /tmp/backend.Dockerfile <<EOF
           FROM eclipse-temurin:8-jre-alpine
-          RUN apk add --no-cache bash curl mariadb-client
-          COPY ./seatunnel-engine /opt/seatunnel
+          RUN apk add --no-cache bash curl mariadb-client wget
+          
+          # 【最底层：下载并解压引擎，只要版本号不变，这层绝对不会重建】
+          RUN wget -nv -t 3 -T 60 "https://dlcdn.apache.org/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" -O /tmp/engine.tar.gz && \\
+              tar -xzf /tmp/engine.tar.gz -C /opt/ && \\
+              mv /opt/apache-seatunnel-${SEATUNNEL_VERSION} /opt/seatunnel && \\
+              rm /tmp/engine.tar.gz
           ENV SEATUNNEL_HOME=/opt/seatunnel
+          
+          # 【引擎层：安装插件和驱动】
+          RUN cd /opt/seatunnel && \\
+              chmod +x bin/*.sh && \\
+              sh bin/install-plugin.sh ${SEATUNNEL_VERSION} || true && \\
+              wget -nv -t 3 -T 60 "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_DRIVER_VERSION}/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" -O "lib/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" || true
+
+          # 【顶部层：只放业务代码，这层变了不影响底下的引擎】
           WORKDIR /app
           COPY ./app.jar /app/app.jar
           COPY ./init.sql /app/init.sql
@@ -187,7 +159,8 @@ jobs:
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:latest \
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:${{ github.sha }} \
             .
-
+            
+      # 前端构建保持不变
       - name: Build and push frontend image
         run: |
           if [ ! -d "seatunnel-ui/dist" ]; then echo "❌ dist 不存在"; exit 1; fi
