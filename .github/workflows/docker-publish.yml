@@ -34,9 +34,6 @@ jobs:
         with:
           node-version: '20'
 
-      # =================================================================
-      # 1. 编译阶段
-      # =================================================================
       - name: 编译 Web 后端 (Maven)
         run: |
           chmod +x build.sh mvnw
@@ -56,15 +53,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # =================================================================
-      # 2. 构建镜像阶段
-      # =================================================================
       - name: 构建并推送【后端镜像】(含引擎与自动建表)
         run: |
-          echo "🔍 寻找主程序 JAR..."
-          JAR_FILE=$(find seatunnel-server -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" -not -name "*.original" | head -n 1)
+          echo "🔍 寻找带 Main-Class 的主程序 JAR..."
+          JAR_FILE=""
+          # 遍历 seatunnel-server 下所有 jar，检查 MANIFEST.MF 是否包含 Main-Class
+          for jar in $(find seatunnel-server -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" -not -name "*.original"); do
+            if unzip -p "$jar" META-INF/MANIFEST.MF 2>/dev/null | grep -q "Main-Class"; then
+              echo "✅ 找到可执行 JAR: $jar"
+              JAR_FILE="$jar"
+              break
+            fi
+          done
+          
+          # 兜底：如果没找到带 Main-Class 的，就找体积最大的那个
+          if [ -z "$JAR_FILE" ]; then
+            JAR_FILE=$(find seatunnel-server -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" -not -name "*.original" -exec ls -S {} + | head -n 1)
+          fi
+
           if [ -z "$JAR_FILE" ]; then echo "❌ 未找到 JAR"; exit 1; fi
-          echo "✅ 找到 JAR: $JAR_FILE"
           cp "$JAR_FILE" ./app.jar
 
           cat > init.sql <<'EOF'
@@ -169,9 +176,6 @@ jobs:
             -t ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web:${{ github.sha }} \
             .
 
-      # =================================================================
-      # 3. 导出离线包阶段
-      # =================================================================
       - name: 导出镜像为压缩包 (用于离线传输)
         run: |
           echo "📦 开始导出并压缩镜像，请耐心等待..."
