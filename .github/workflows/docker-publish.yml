@@ -1,4 +1,4 @@
-name: 构建并发布 SeaTunnel Web 镜像 (含引擎打包与离线导出)
+name: 构建并发布 SeaTunnel Web 镜像
 
 on:
   workflow_dispatch:
@@ -38,7 +38,6 @@ jobs:
         run: |
           chmod +x build.sh mvnw
           sh build.sh code
-          # 【关键修复】强制跳过 Checkstyle 和 Javadoc 检查，确保 JAR 包一定能生成
           ./mvnw package -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
 
       - name: 编译 Web 前端 (NPM)
@@ -54,37 +53,34 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 构建并推送【后端镜像】(含引擎与自动建表)
+      - name: 构建并推送【后端镜像】
         run: |
-          echo "🔍 在 seatunnel-app/target 目录下寻找主程序 JAR..."
-          JAR_FILE=""
+          echo "🔍 正在查找完整的发行包..."
+          # 找编译好的发行包（zip 或 tar.gz）
+          DIST_PACKAGE=$(find seatunnel-web-dist/target -name "*.zip" -o -name "*.tar.gz" | head -n 1)
           
-          # 【关键修复】精确在 seatunnel-app 模块的 target 目录下查找 JAR
-          TARGET_JAR=$(find seatunnel-server/seatunnel-app/target -maxdepth 1 -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" -not -name "*.original" 2>/dev/null | head -n 1)
-          
-          if [ -n "$TARGET_JAR" ]; then
-            JAR_FILE="$TARGET_JAR"
-          else
-            # 如果精确路径没找到，再尝试从发行包 (tar.gz/zip) 中解压查找
-            echo "⚠️ 在 seatunnel-app/target 未找到 JAR，尝试从发行包中查找..."
-            DIST_PACKAGE=$(find . -name "*.tar.gz" -o -name "*.zip" | head -n 1)
-            if [ -n "$DIST_PACKAGE" ]; then
-              echo "📦 找到发行包: $DIST_PACKAGE"
-              mkdir -p /tmp/dist
-              tar -zxf "$DIST_PACKAGE" -C /tmp/dist 2>/dev/null || unzip -q "$DIST_PACKAGE" -d /tmp/dist 2>/dev/null
-              JAR_FILE=$(find /tmp/dist -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" -exec du -b {} + | sort -rn | awk '{print $2}' | head -n 1)
-            fi
-          fi
-
-          if [ -z "$JAR_FILE" ]; then 
-            echo "❌ 彻底找不到 JAR 包，Maven 编译大概率报错了！"
+          if [ -z "$DIST_PACKAGE" ]; then
+            echo "❌ 未找到发行包，编译可能失败"
             exit 1
           fi
           
-          echo "✅ 选定主程序 JAR: $JAR_FILE"
-          cp "$JAR_FILE" ./app.jar
+          echo "📦 找到发行包: $DIST_PACKAGE"
+          mkdir -p /tmp/web-dist
+          
+          # 解压发行包
+          unzip -q "$DIST_PACKAGE" -d /tmp/web-dist 2>/dev/null || tar -zxf "$DIST_PACKAGE" -C /tmp/web-dist 2>/dev/null
+          
+          # 找到解压后真正的目录（排除外层可能多套的一层文件夹）
+          DIST_DIR=$(find /tmp/web-dist -maxdepth 1 -type d -name "apache-seatunnel-web-*" | head -n 1)
+          if [ -z "$DIST_DIR" ]; then
+            DIST_DIR="/tmp/web-dist"
+          fi
+          
+          echo "✅ 找到解压目录: $DIST_DIR"
+          # 将完整目录复制到当前构建上下文
+          cp -r "$DIST_DIR" ./web-app
 
-          # 生成初始化 SQL (不变)
+          # 准备初始化 SQL
           cat > init.sql <<'EOF'
           CREATE TABLE IF NOT EXISTS `t_seatunnel_web_workspace` (
             `id` bigint(20) NOT NULL AUTO_INCREMENT,
@@ -107,41 +103,47 @@ jobs:
           INSERT IGNORE INTO `t_seatunnel_web_user` (`username`, `password`) VALUES ('admin', 'admin');
           EOF
 
-          # 生成启动脚本 (不变)
+          # 准备启动脚本
           cat > entrypoint.sh <<'EOF'
           #!/bin/sh
           DB_HOST=${SEATUNNEL_WEB_DATABASE_HOST:-mysql}
           DB_PORT=${SEATUNNEL_WEB_DATABASE_PORT:-3306}
           echo "⏳ 等待元数据库 ($DB_HOST:$DB_PORT) 就绪..."
           until nc -z "$DB_HOST" "$DB_PORT"; do sleep 2; done
+          
           echo "🔥 启动 Zeta 引擎..."
           /opt/seatunnel/bin/seatunnel-cluster.sh -d
-          echo "🔥 启动 Web 应用（交由 Spring Boot 自动执行 init.sql 建表）..."
-          exec java -jar /app/app.jar \
-            --spring.flyway.enabled=false \
-            --spring.sql.init.mode=always \
-            --spring.sql.init.schema-locations=file:/app/init.sql \
-            --spring.sql.init.continue-on-error=true
+          
+          echo "🔥 启动 Web 应用（调用官方脚本）..."
+          # 核心修改：直接调用官方自带的启动脚本，并传入 Spring 初始化参数
+          export JAVA_OPTS="-Xms512m -Xmx1024m"
+          exec sh /app/web-app/bin/seatunnel-server.sh --spring.flyway.enabled=false --spring.sql.init.mode=always --spring.sql.init.schema-locations=file:/app/init.sql --spring.sql.init.continue-on-error=true
           EOF
           chmod +x entrypoint.sh
 
-          # 构建后端镜像 (不变)
+          # 编写 Dockerfile
           cat > /tmp/backend.Dockerfile <<EOF
           FROM eclipse-temurin:8-jre-alpine
           RUN apk add --no-cache bash curl wget netcat-openbsd
+          
+          # 安装 Zeta 引擎
           RUN wget -nv -t 3 -T 60 "https://dlcdn.apache.org/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" -O /tmp/engine.tar.gz && \\
               tar -xzf /tmp/engine.tar.gz -C /opt/ && \\
               mv /opt/apache-seatunnel-${SEATUNNEL_VERSION} /opt/seatunnel && \\
               rm /tmp/engine.tar.gz
           ENV SEATUNNEL_HOME=/opt/seatunnel
+          
           RUN cd /opt/seatunnel && \\
               chmod +x bin/*.sh && \\
               sh bin/install-plugin.sh ${SEATUNNEL_VERSION} || true && \\
               wget -nv -t 3 -T 60 "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_DRIVER_VERSION}/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" -O "lib/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" || true
-          WORKDIR /app
-          COPY ./app.jar /app/app.jar
+
+          # 将完整的 Web 目录拷贝进去
+          COPY ./web-app /app/web-app
           COPY ./init.sql /app/init.sql
           COPY ./entrypoint.sh /app/entrypoint.sh
+          
+          WORKDIR /app
           EXPOSE 9527
           ENTRYPOINT ["/app/entrypoint.sh"]
           EOF
@@ -157,7 +159,6 @@ jobs:
 
       - name: 构建并推送【前端镜像】
         run: |
-          # ... (保持不变) ...
           if [ ! -d "seatunnel-ui/dist" ]; then echo "❌ dist 不存在"; exit 1; fi
           cat > nginx.conf <<'EOF'
           server {
@@ -192,7 +193,7 @@ jobs:
 
       - name: 导出镜像为压缩包 (用于离线传输)
         run: |
-          echo "📦 开始导出并压缩镜像，请耐心等待..."
+          echo "📦 开始导出并压缩镜像..."
           docker save ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web-api:latest | gzip > seatunnel-web-api.tar.gz
           docker save ${{ env.REGISTRY }}/${{ env.IMAGE_BASE }}/seatunnel-web:latest | gzip > seatunnel-web.tar.gz
           ls -lh *.tar.gz
