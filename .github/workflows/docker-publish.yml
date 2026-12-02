@@ -1,4 +1,4 @@
-name: 构建并发布 SeaTunnel Web 镜像 (官方库名+修复Nginx)
+name: 构建并发布 SeaTunnel Web 镜像 (终极完美版)
 
 on:
   workflow_dispatch:
@@ -40,30 +40,36 @@ jobs:
           npm install
           if npm run | grep -q "build:prod"; then npm run build:prod; else npm run build; fi
 
-      - name: 编译后端并拼装完整依赖
+      - name: 编译后端并提取所需组件
         run: |
           chmod +x mvnw
           ./mvnw clean install -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
           
+          # 1. 提取主程序 JAR
           JAR_FILE=$(find seatunnel-server/seatunnel-app/target -maxdepth 1 -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | head -n 1)
           if [ -z "$JAR_FILE" ]; then echo "❌ 找不到主程序 JAR"; exit 1; fi
           cp "$JAR_FILE" ./app.jar
           
+          # 2. 提取所有运行依赖到 lib 目录
           cd seatunnel-server/seatunnel-app
           ../../mvnw dependency:copy-dependencies -DoutputDirectory=../../lib -DincludeScope=runtime || true
           cd ../..
           
+          # 3. 【核心修复】提取数据源插件到 plugins 目录
+          mkdir -p ./plugins
+          find seatunnel-datasource/seatunnel-datasource-plugins -name "*.jar" ! -name "*sources*" ! -name "*javadoc*" ! -name "*.original" -exec cp {} ./plugins/ \;
+          echo "✅ 提取的数据源插件数量：$(ls plugins | wc -l)"
+          
+          # 4. 拷贝前端静态资源
           mkdir -p ./web
           cp -r seatunnel-ui/dist/* ./web/
 
-          # 【关键修改】直接提取官方原版的 SQL 文件
+          # 5. 提取官方原版 SQL
           SQL_FILE=$(find . -name "seatunnel_server_mysql.sql" | head -n 1)
           if [ -n "$SQL_FILE" ]; then
-            echo "✅ 找到官方 SQL: $SQL_FILE"
             cp "$SQL_FILE" ./init.sql
           else
-            echo "❌ 找不到官方 SQL 文件，编译失败"
-            exit 1
+            echo "❌ 找不到官方 SQL 文件"; exit 1
           fi
 
       - name: 登录 GitHub 镜像仓库 (GHCR)
@@ -87,8 +93,7 @@ jobs:
           echo "⏳ 等待元数据库 ($DB_HOST:$DB_PORT) 就绪..."
           until nc -z "$DB_HOST" "$DB_PORT"; do sleep 2; done
           
-          echo "🔧 执行官方原版 SQL (自动建 seatunnel 库和所有表)..."
-          # 注意：因为官方 SQL 内部自带 CREATE DATABASE 和 USE，所以这里不需要 -D 指定库名
+          echo "🔧 检查并初始化数据库表结构 (官方 SQL 自动建 seatunnel 库)..."
           mariadb -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" < /app/init.sql || echo "⚠️ 建表跳过：表可能已存在"
           
           echo "🔥 启动 Zeta 引擎..."
@@ -96,13 +101,14 @@ jobs:
           
           echo "🚀 启动 Web 应用..."
           cd /app
-          exec java -Xms512m -Xmx1024m -cp "app.jar:lib/*:." org.apache.seatunnel.app.SeatunnelApplication
+          # 【核心修复】把 JWT 密钥动态传给 Java 进程
+          export JWT_SECRET_KEY=${JWT_SECRET_KEY:-"a3f5c8d2e1b4098765432109abcdef12"}
+          exec java -Xms512m -Xmx1024m -Djwt.secretKey=$JWT_SECRET_KEY -cp "app.jar:lib/*:." org.apache.seatunnel.app.SeatunnelApplication
           EOF
           chmod +x entrypoint.sh
 
           cat > /tmp/backend.Dockerfile <<EOF
           FROM eclipse-temurin:8-jre-alpine
-          # 增加 mariadb-client 用于执行 SQL
           RUN apk add --no-cache bash curl wget netcat-openbsd mariadb-client
           
           RUN wget -nv -t 3 -T 60 "https://dlcdn.apache.org/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" -O /tmp/engine.tar.gz && \\
@@ -118,6 +124,7 @@ jobs:
 
           COPY ./app.jar /app/app.jar
           COPY ./lib /app/lib
+          COPY ./plugins /app/plugins
           COPY ./web /app/web
           COPY ./init.sql /app/init.sql
           COPY ./entrypoint.sh /app/entrypoint.sh
@@ -139,13 +146,14 @@ jobs:
       - name: 构建并推送【前端镜像】
         run: |
           if [ ! -d "seatunnel-ui/dist" ]; then echo "❌ dist 不存在"; exit 1; fi
-          # 【关键修改】彻底修复 Nginx 路由，拦截 /seatunnel/api/ 并兜底页面
+          
+          # 【核心修复】Nginx 支持根路径和 /ui/ 路径双端访问
           cat > nginx.conf <<'EOF'
           server {
               listen 80;
               server_name localhost;
 
-              # 拦截前端真实发出的请求路径
+              # 1. 拦截 API 请求
               location /seatunnel/api/ {
                   proxy_pass http://seatunnel-web-api:9527;
                   proxy_set_header Host $host;
@@ -153,19 +161,35 @@ jobs:
                   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
               }
 
-              # 静态文件兜底
+              # 2. 处理 JS/CSS 静态资源 (兼容前端写死的 /ui/assets/ 路径)
+              location /ui/assets/ {
+                  alias /usr/share/nginx/html/assets/;
+              }
+              location /assets/ {
+                  alias /usr/share/nginx/html/assets/;
+              }
+
+              # 3. 页面路由兜底
+              location /ui/ {
+                  alias /usr/share/nginx/html/;
+                  index index.html;
+                  try_files $uri $uri/ /ui/index.html;
+              }
+
               location / {
-                  root   /usr/share/nginx/html;
-                  index  index.html;
-                  try_files $uri $uri/ /index.html;
+                  root /usr/share/nginx/html;
+                  index index.html;
+                  try_files $uri $uri/ /ui/index.html;
               }
           }
           EOF
+          
           cat > /tmp/frontend.Dockerfile <<'EOF'
           FROM nginx:stable-alpine
           COPY seatunnel-ui/dist/ /usr/share/nginx/html/
           COPY nginx.conf /etc/nginx/conf.d/default.conf
           EOF
+          
           docker buildx build \
             -f /tmp/frontend.Dockerfile \
             --push \
