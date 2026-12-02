@@ -42,8 +42,23 @@ jobs:
 
       - name: 编译后端并提取所需组件
         run: |
-          chmod +x mvnw
-          ./mvnw clean install -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
+          # 【核心修复】配置阿里云 Maven 镜像，避免 429 限流并加速下载
+          mkdir -p ~/.m2
+          cat > ~/.m2/settings.xml << 'EOF'
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>aliyunmaven</id>
+                <mirrorOf>*</mirrorOf>
+                <name>阿里云公共仓库</name>
+                <url>https://maven.aliyun.com/repository/public</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          
+          # 【核心修复】直接用系统自带的 mvn，抛弃 mvnw
+          mvn clean install -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
           
           # 1. 提取主程序 JAR
           JAR_FILE=$(find seatunnel-server/seatunnel-app/target -maxdepth 1 -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | head -n 1)
@@ -52,10 +67,10 @@ jobs:
           
           # 2. 提取所有运行依赖到 lib 目录
           cd seatunnel-server/seatunnel-app
-          ../../mvnw dependency:copy-dependencies -DoutputDirectory=../../lib -DincludeScope=runtime || true
+          mvn dependency:copy-dependencies -DoutputDirectory=../../lib -DincludeScope=runtime || true
           cd ../..
           
-          # 3. 【核心修复】提取数据源插件到 plugins 目录
+          # 3. 提取数据源插件到 plugins 目录
           mkdir -p ./plugins
           find seatunnel-datasource/seatunnel-datasource-plugins -name "*.jar" ! -name "*sources*" ! -name "*javadoc*" ! -name "*.original" -exec cp {} ./plugins/ \;
           echo "✅ 提取的数据源插件数量：$(ls plugins | wc -l)"
@@ -101,7 +116,6 @@ jobs:
           
           echo "🚀 启动 Web 应用..."
           cd /app
-          # 【核心修复】把 JWT 密钥动态传给 Java 进程
           export JWT_SECRET_KEY=${JWT_SECRET_KEY:-"a3f5c8d2e1b4098765432109abcdef12"}
           exec java -Xms512m -Xmx1024m -Djwt.secretKey=$JWT_SECRET_KEY -cp "app.jar:lib/*:." org.apache.seatunnel.app.SeatunnelApplication
           EOF
@@ -147,13 +161,11 @@ jobs:
         run: |
           if [ ! -d "seatunnel-ui/dist" ]; then echo "❌ dist 不存在"; exit 1; fi
           
-          # 【核心修复】Nginx 支持根路径和 /ui/ 路径双端访问
           cat > nginx.conf <<'EOF'
           server {
               listen 80;
               server_name localhost;
 
-              # 1. 拦截 API 请求
               location /seatunnel/api/ {
                   proxy_pass http://seatunnel-web-api:9527;
                   proxy_set_header Host $host;
@@ -161,7 +173,6 @@ jobs:
                   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
               }
 
-              # 2. 处理 JS/CSS 静态资源 (兼容前端写死的 /ui/assets/ 路径)
               location /ui/assets/ {
                   alias /usr/share/nginx/html/assets/;
               }
@@ -169,7 +180,6 @@ jobs:
                   alias /usr/share/nginx/html/assets/;
               }
 
-              # 3. 页面路由兜底
               location /ui/ {
                   alias /usr/share/nginx/html/;
                   index index.html;
