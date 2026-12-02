@@ -1,4 +1,4 @@
-name: 构建并发布 SeaTunnel Web 镜像 (绝对稳定版)
+name: 构建并发布 SeaTunnel Web 镜像 (官方库名+修复Nginx)
 
 on:
   workflow_dispatch:
@@ -43,24 +43,28 @@ jobs:
       - name: 编译后端并拼装完整依赖
         run: |
           chmod +x mvnw
-          # 1. 使用最原生的 Maven 编译打包，跳过所有检查和测试
           ./mvnw clean install -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
           
-          # 2. 提取主程序包 (准确锁定 seatunnel-app 模块的构建产物)
           JAR_FILE=$(find seatunnel-server/seatunnel-app/target -maxdepth 1 -type f -name "*.jar" -not -name "*sources*" -not -name "*javadoc*" | head -n 1)
           if [ -z "$JAR_FILE" ]; then echo "❌ 找不到主程序 JAR"; exit 1; fi
           cp "$JAR_FILE" ./app.jar
           
-          # 3. 核心操作：自己拉取所有依赖包到 lib 目录
           cd seatunnel-server/seatunnel-app
           ../../mvnw dependency:copy-dependencies -DoutputDirectory=../../lib -DincludeScope=runtime || true
           cd ../..
           
-          echo "✅ 成功提取依赖包数量：$(ls lib | wc -l)"
-          
-          # 4. 拷贝前端静态资源
           mkdir -p ./web
           cp -r seatunnel-ui/dist/* ./web/
+
+          # 【关键修改】直接提取官方原版的 SQL 文件
+          SQL_FILE=$(find . -name "seatunnel_server_mysql.sql" | head -n 1)
+          if [ -n "$SQL_FILE" ]; then
+            echo "✅ 找到官方 SQL: $SQL_FILE"
+            cp "$SQL_FILE" ./init.sql
+          else
+            echo "❌ 找不到官方 SQL 文件，编译失败"
+            exit 1
+          fi
 
       - name: 登录 GitHub 镜像仓库 (GHCR)
         uses: docker/login-action@v3
@@ -71,65 +75,47 @@ jobs:
 
       - name: 构建并推送【后端镜像】
         run: |
-          cat > init.sql <<'EOF'
-          CREATE TABLE IF NOT EXISTS `t_seatunnel_web_workspace` (
-            `id` bigint(20) NOT NULL AUTO_INCREMENT,
-            `workspace_name` varchar(255) NOT NULL,
-            `description` varchar(255) DEFAULT NULL,
-            `create_time` datetime DEFAULT CURRENT_TIMESTAMP,
-            `update_time` datetime DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-            PRIMARY KEY (`id`),
-            UNIQUE KEY `uk_workspace_name` (`workspace_name`)
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-          INSERT IGNORE INTO `t_seatunnel_web_workspace` (`workspace_name`, `description`) VALUES ('default', 'Default Workspace');
-          CREATE TABLE IF NOT EXISTS `t_seatunnel_web_user` (
-            `id` bigint(20) NOT NULL AUTO_INCREMENT,
-            `username` varchar(255) NOT NULL,
-            `password` varchar(255) NOT NULL,
-            `create_time` datetime DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (`id`),
-            UNIQUE KEY `uk_username` (`username`)
-          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-          INSERT IGNORE INTO `t_seatunnel_web_user` (`username`, `password`) VALUES ('admin', 'admin');
-          EOF
-
           cat > entrypoint.sh <<'EOF'
           #!/bin/sh
           DB_HOST=${SEATUNNEL_WEB_DATABASE_HOST:-mysql}
           DB_PORT=${SEATUNNEL_WEB_DATABASE_PORT:-3306}
+          DB_USER=${SPRING_DATASOURCE_USERNAME:-root}
+          DB_PASS=${SPRING_DATASOURCE_PASSWORD:-root}
+          
+          export MYSQL_PWD=$DB_PASS
+
           echo "⏳ 等待元数据库 ($DB_HOST:$DB_PORT) 就绪..."
           until nc -z "$DB_HOST" "$DB_PORT"; do sleep 2; done
+          
+          echo "🔧 执行官方原版 SQL (自动建 seatunnel 库和所有表)..."
+          # 注意：因为官方 SQL 内部自带 CREATE DATABASE 和 USE，所以这里不需要 -D 指定库名
+          mariadb -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" < /app/init.sql || echo "⚠️ 建表跳过：表可能已存在"
           
           echo "🔥 启动 Zeta 引擎..."
           /opt/seatunnel/bin/seatunnel-cluster.sh -d
           
           echo "🚀 启动 Web 应用..."
           cd /app
-          SPRING_OPTS="--spring.flyway.enabled=false --spring.sql.init.mode=always --spring.sql.init.schema-locations=file:/app/init.sql --spring.sql.init.continue-on-error=true"
-          
-          # 使用已确认的绝对类名 + 自建 lib 启动
-          exec java -Xms512m -Xmx1024m -cp "app.jar:lib/*:." org.apache.seatunnel.app.SeatunnelApplication $SPRING_OPTS
+          exec java -Xms512m -Xmx1024m -cp "app.jar:lib/*:." org.apache.seatunnel.app.SeatunnelApplication
           EOF
           chmod +x entrypoint.sh
 
           cat > /tmp/backend.Dockerfile <<EOF
           FROM eclipse-temurin:8-jre-alpine
-          RUN apk add --no-cache bash curl wget netcat-openbsd
+          # 增加 mariadb-client 用于执行 SQL
+          RUN apk add --no-cache bash curl wget netcat-openbsd mariadb-client
           
-          # 安装 Zeta 引擎
           RUN wget -nv -t 3 -T 60 "https://dlcdn.apache.org/seatunnel/${SEATUNNEL_VERSION}/apache-seatunnel-${SEATUNNEL_VERSION}-bin.tar.gz" -O /tmp/engine.tar.gz && \\
               tar -xzf /tmp/engine.tar.gz -C /opt/ && \\
               mv /opt/apache-seatunnel-${SEATUNNEL_VERSION} /opt/seatunnel && \\
               rm /tmp/engine.tar.gz
           ENV SEATUNNEL_HOME=/opt/seatunnel
           
-          # 安装 MySQL 驱动
           RUN cd /opt/seatunnel && \\
               chmod +x bin/*.sh && \\
               sh bin/install-plugin.sh ${SEATUNNEL_VERSION} || true && \\
               wget -nv -t 3 -T 60 "https://repo1.maven.org/maven2/com/mysql/mysql-connector-j/${MYSQL_DRIVER_VERSION}/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" -O "lib/mysql-connector-j-${MYSQL_DRIVER_VERSION}.jar" || true
 
-          # 复制拼装好的应用
           COPY ./app.jar /app/app.jar
           COPY ./lib /app/lib
           COPY ./web /app/web
@@ -153,20 +139,25 @@ jobs:
       - name: 构建并推送【前端镜像】
         run: |
           if [ ! -d "seatunnel-ui/dist" ]; then echo "❌ dist 不存在"; exit 1; fi
+          # 【关键修改】彻底修复 Nginx 路由，拦截 /seatunnel/api/ 并兜底页面
           cat > nginx.conf <<'EOF'
           server {
               listen 80;
               server_name localhost;
-              location /ui/ {
-                  alias /usr/share/nginx/html/;
-                  index index.html;
-                  try_files $uri $uri/ /ui/index.html;
-              }
-              location /api/ {
-                  proxy_pass http://seatunnel-web-api:9527/;
+
+              # 拦截前端真实发出的请求路径
+              location /seatunnel/api/ {
+                  proxy_pass http://seatunnel-web-api:9527;
                   proxy_set_header Host $host;
                   proxy_set_header X-Real-IP $remote_addr;
                   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              }
+
+              # 静态文件兜底
+              location / {
+                  root   /usr/share/nginx/html;
+                  index  index.html;
+                  try_files $uri $uri/ /index.html;
               }
           }
           EOF
