@@ -117,7 +117,7 @@ jobs:
           echo "🚀 启动 Web 应用..."
           cd /app
           export JWT_SECRET_KEY=${JWT_SECRET_KEY:-"a3f5c8d2e1b4098765432109abcdef12"}
-          exec java -Xms512m -Xmx1024m -Djwt.secretKey=$JWT_SECRET_KEY -cp "app.jar:lib/*:." org.apache.seatunnel.app.SeatunnelApplication
+          exec java -Xms512m -Xmx1024m -Djwt.secretKey=$JWT_SECRET_KEY -cp "app.jar:lib/*:plugins/*:." org.apache.seatunnel.app.SeatunnelApplication
           EOF
           chmod +x entrypoint.sh
 
