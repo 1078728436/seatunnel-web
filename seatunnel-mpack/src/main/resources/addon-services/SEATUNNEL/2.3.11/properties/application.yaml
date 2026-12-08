@@ -17,6 +17,9 @@
 
 server:
   port: {{web_server_port}}
+  tomcat:
+    max-http-form-post-size: 50MB
+    max-swallow-size: 50MB
   ssl:
     enabled: {{seatunnel_web_ssl_enabled}}
     key-store: {{seatunnel_web_ssl_keystore}}

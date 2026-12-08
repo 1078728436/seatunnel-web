@@ -17,6 +17,9 @@
 
 server:
   port: 8801
+  tomcat:
+    max-http-form-post-size: 50MB
+    max-swallow-size: 50MB
 
 spring:
   application:
