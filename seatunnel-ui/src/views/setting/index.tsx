@@ -92,7 +92,11 @@ const Setting = defineComponent({
                       { value: 6000, label: '6000ms' },
                       { value: 10000, label: '10000ms' },
                       { value: 20000, label: '20000ms' },
-                      { value: 30000, label: '30000ms' }
+                      { value: 30000, label: '30000ms' },
+                      { value: 60000, label: '60000ms' },
+                      { value: 120000, label: '120000ms' },
+                      { value: 180000, label: '180000ms' },
+                      { value: 300000, label: '300000ms' }
                     ]}
                   />
                 </div>

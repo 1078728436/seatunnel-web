@@ -24,7 +24,7 @@ export const useSettingStore = defineStore({
     sequenceColumn: false,
     dataUniqueValue: false,
     fillet: 15,
-    requestTime: 6000,
+    requestTime: 30000,
     locales: 'en_US',
     workspaces: []
   }),

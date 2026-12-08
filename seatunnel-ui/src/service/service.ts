@@ -38,10 +38,10 @@ const handleError = (res: AxiosResponse<any, any>) => {
   window.$message.error(res.data.msg)
 }
 
+const DEFAULT_TIMEOUT = 30000
+
 const baseRequestConfig: AxiosRequestConfig = {
-  timeout: settingStore.getRequestTimeValue
-    ? settingStore.getRequestTimeValue
-    : 6000,
+  timeout: settingStore.getRequestTimeValue || DEFAULT_TIMEOUT,
   baseURL: '/seatunnel/api/v1'
 }
 
@@ -61,6 +61,15 @@ service.interceptors.request.use((config: InternalAxiosRequestConfig) => {
     config.headers &&
       (config.headers.token = (userStore.getUserInfo as UserDetail)
         .token as string)
+  }
+
+  const requestTime = settingStore.getRequestTimeValue || DEFAULT_TIMEOUT
+  // Only apply store timeout when the request did not set an explicit timeout
+  if (
+    config.timeout === undefined ||
+    config.timeout === service.defaults.timeout
+  ) {
+    config.timeout = requestTime
   }
 
   return config
