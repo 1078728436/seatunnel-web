@@ -42,7 +42,7 @@ jobs:
 
       - name: 编译后端并提取所需组件
         run: |
-          # 【核心修复】配置阿里云 Maven 镜像，避免 429 限流并加速下载
+          # 配置阿里云 Maven 镜像，避免 429 限流并加速下载
           mkdir -p ~/.m2
           cat > ~/.m2/settings.xml << 'EOF'
           <settings>
@@ -57,7 +57,7 @@ jobs:
           </settings>
           EOF
           
-          # 【核心修复】直接用系统自带的 mvn，抛弃 mvnw
+          # 直接用系统自带的 mvn，抛弃 mvnw
           mvn clean install -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
           
           # 1. 提取主程序 JAR
@@ -108,8 +108,16 @@ jobs:
           echo "⏳ 等待元数据库 ($DB_HOST:$DB_PORT) 就绪..."
           until nc -z "$DB_HOST" "$DB_PORT"; do sleep 2; done
           
-          echo "🔧 检查并初始化数据库表结构 (官方 SQL 自动建 seatunnel 库)..."
-          mariadb -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" < /app/init.sql || echo "⚠️ 建表跳过：表可能已存在"
+          echo "🔧 检查数据库表结构..."
+          # 【核心修复】检查 user 表是否已存在，存在则跳过初始化，防止重启清空数据
+          TABLE_EXISTS=$(mariadb -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" -N -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'seatunnel' AND table_name = 'user';" 2>/dev/null || echo "0")
+          
+          if [ "$TABLE_EXISTS" = "0" ] || [ -z "$TABLE_EXISTS" ]; then
+            echo "🚀 检测到空库，执行官方 SQL 初始化..."
+            mariadb -h"$DB_HOST" -P"$DB_PORT" -u"$DB_USER" < /app/init.sql || echo "⚠️ 建表警告：可能部分表已存在"
+          else
+            echo "✅ 数据库表已存在，跳过初始化操作，保护现有数据。"
+          fi
           
           echo "🔥 启动 Zeta 引擎..."
           /opt/seatunnel/bin/seatunnel-cluster.sh -d
@@ -171,6 +179,8 @@ jobs:
                   proxy_set_header Host $host;
                   proxy_set_header X-Real-IP $remote_addr;
                   proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_read_timeout 300s;
+                  proxy_send_timeout 300s;
               }
 
               location /ui/assets/ {
