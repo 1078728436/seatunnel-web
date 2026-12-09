@@ -22,12 +22,27 @@ jobs:
       - name: 拉取仓库代码
         uses: actions/checkout@v4
 
+      - name: 配置 Maven settings（需在缓存还原前写入）
+        run: |
+          mkdir -p ~/.m2
+          cp .github/maven-settings.xml ~/.m2/settings.xml
+
       - name: 设置 JDK 8 环境
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '8'
           cache: 'maven'
+
+      - name: 规范化本地仓库 repository ID
+        run: |
+          if [ -d "$HOME/.m2/repository" ]; then
+            find "$HOME/.m2/repository" -name '_remote.repositories' -type f -exec \
+              sed -i 's/central/aliyunmaven/g' {} +
+            echo "✅ 已将 _remote.repositories 中的 central 规范为 aliyunmaven"
+          else
+            echo "ℹ️ 本地仓库尚不存在，跳过规范化"
+          fi
 
       - name: 设置 Node.js 20 环境
         uses: actions/setup-node@v4
@@ -42,22 +57,7 @@ jobs:
 
       - name: 编译后端并提取所需组件
         run: |
-          # 配置阿里云 Maven 镜像，避免 429 限流并加速下载
-          mkdir -p ~/.m2
-          cat > ~/.m2/settings.xml << 'EOF'
-          <settings>
-            <mirrors>
-              <mirror>
-                <id>aliyunmaven</id>
-                <mirrorOf>*</mirrorOf>
-                <name>阿里云公共仓库</name>
-                <url>https://maven.aliyun.com/repository/public</url>
-              </mirror>
-            </mirrors>
-          </settings>
-          EOF
-          
-          # 直接用系统自带的 mvn，抛弃 mvnw
+          # 直接用系统自带的 mvn，抛弃 mvnw（settings 已提前配置为 aliyunmaven）
           mvn clean install -DskipTests -Dcheckstyle.skip=true -Dmaven.javadoc.skip=true || true
           
           # 1. 提取主程序 JAR
